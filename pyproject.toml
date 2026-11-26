@@ -1,0 +1,14 @@
+[project]
+name = "comfy-pocket-files"
+description = "Companion custom node for the Comfy Pocket iOS app: list and delete files in ComfyUI's input/output folders."
+version = "1.0.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/qazkaka/comfy-pocket-files"
+
+[tool.comfy]
+PublisherId = ""  # Fill in after creating a publisher at https://registry.comfy.org
+DisplayName = "Comfy Pocket Files"
+Icon = ""

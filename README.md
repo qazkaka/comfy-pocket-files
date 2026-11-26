@@ -1,0 +1,68 @@
+# Comfy Pocket Files
+
+A companion custom node for the **Comfy Pocket** iOS app.
+It lets the app list, and optionally delete, files in ComfyUI's `input` and `output` folders.
+
+- Adds HTTP routes only. It does not add any nodes to the graph.
+- No extra Python packages are required.
+- Deleting files is **disabled by default**.
+
+Without this node, Comfy Pocket can still show outputs from ComfyUI's history and images listed by the `LoadImage` node.
+This node adds the full contents of the folders (newest first, including subfolders) and deletion.
+
+## Installation
+
+### ComfyUI Manager
+
+Search for **Comfy Pocket Files** in ComfyUI Manager, install it, and restart ComfyUI.
+
+### Manual
+
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/qazkaka/comfy-pocket-files.git
+```
+
+Restart ComfyUI. You can also download the ZIP and put the extracted folder in `custom_nodes`.
+
+### Set up the app
+
+In Comfy Pocket, open the server → ⋯ → **ファイル管理** (File management) and choose **Comfy Pocket拡張ノード** (extension node) under **取得方法** (Access).
+The app checks for the node and shows **検出しました** (Detected) when it is found.
+
+## Allowing deletion
+
+Deleting is off until you turn it on. To allow it, copy `config.example.json` to `config.json` in this folder and set:
+
+```json
+{
+  "allow_delete": true
+}
+```
+
+The file is read on every request, so no restart is needed.
+Alternatively, start ComfyUI with the environment variable `COMFY_POCKET_ALLOW_DELETE=1`.
+
+`config.json` is ignored by git, so updating the node keeps your setting.
+
+## Routes
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/pocket/files/info` | Name, version, and whether deletion is allowed |
+| GET | `/pocket/files?type=input\|output&limit=2000` | Media files, newest first, including subfolders (max 10000) |
+| POST | `/pocket/files/delete` | Deletes the given files (max 500 per request) |
+
+Only image, video, and audio files inside the `input` and `output` folders are listed or deleted.
+Paths that resolve outside those folders, including through symbolic links, are rejected.
+
+## Security
+
+These routes use the same access control as ComfyUI itself: **anyone who can reach your ComfyUI can list your files, and can delete them if deletion is allowed.**
+Keep ComfyUI on your LAN or a VPN such as Tailscale. If you expose it to the internet, put it behind a reverse proxy with authentication.
+
+## License
+
+GPL-3.0-or-later. This node imports ComfyUI modules (GPL-3.0), so it is distributed under the same terms. See [LICENSE](LICENSE).
+
+Comfy Pocket is an unofficial client for ComfyUI and is not affiliated with the ComfyUI developers.
