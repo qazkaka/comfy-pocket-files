@@ -1,10 +1,11 @@
 # Comfy Pocket Files
 
 A companion custom node for the **Comfy Pocket** iOS app.
-It lets the app list, and optionally delete, files in ComfyUI's `input` and `output` folders.
+It lets the app list, and optionally delete, files in ComfyUI's `input` and `output` folders,
+and serves small thumbnails so the app's file lists load quickly over slow connections.
 
 - Adds HTTP routes only. It does not add any nodes to the graph.
-- No extra Python packages are required.
+- No extra Python packages are required. Video thumbnails use PyAV (`av`), which current ComfyUI already installs.
 - Deleting files is **disabled by default**.
 
 Without this node, Comfy Pocket can still show outputs from ComfyUI's history and images listed by the `LoadImage` node.
@@ -52,6 +53,10 @@ Alternatively, start ComfyUI with the environment variable `COMFY_POCKET_ALLOW_D
 | GET | `/pocket/files/info` | Name, version, and whether deletion is allowed |
 | GET | `/pocket/files?type=input\|output&limit=2000` | Media files, newest first, including subfolders (max 10000) |
 | POST | `/pocket/files/delete` | Deletes the given files (max 500 per request) |
+| GET | `/pocket/files/thumb?filename=…&subfolder=…&type=input\|output\|temp&size=400` | A small WebP of an image, or of a video's first frame (size 64–1024) |
+
+Thumbnails are cached in ComfyUI's `user/comfy-pocket/thumbs` folder (up to about 4000 files) and remade when the original changes.
+You can delete that folder at any time.
 
 Only image, video, and audio files inside the `input` and `output` folders are listed or deleted.
 Paths that resolve outside those folders, including through symbolic links, are rejected.

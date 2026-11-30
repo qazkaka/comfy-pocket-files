@@ -8,6 +8,11 @@ It adds HTTP routes only (no nodes):
   GET  /pocket/files?type=output&limit=2000   -> {"files": [{filename, subfolder, type, size, modified}], "total": n, "delete": false}
   POST /pocket/files/delete  {"files": [{filename, subfolder, type}]}
                                               -> {"deleted": [...], "missing": [...], "failed": [{..., "error"}]}
+  GET  /pocket/files/thumb?filename=a.png&subfolder=&type=output&size=400
+                                              -> a small WebP (or JPEG) of an image or a video's first frame
+
+Thumbnails are cached in ComfyUI's user folder (`user/comfy-pocket/thumbs`) and remade when the file changes.
+Video frames need PyAV (`av`), which current ComfyUI already installs; without it, videos get no thumbnail.
 
 Only media files directly inside the input/output folders (and their subfolders) are listed or deleted.
 Paths that resolve outside those folders, including through symbolic links, are rejected.
@@ -19,17 +24,25 @@ Alternatively, start ComfyUI with the environment variable COMFY_POCKET_ALLOW_DE
 """
 
 import asyncio
+import hashlib
+import io
 import json
 import os
+import threading
 
 from aiohttp import web
 
 import folder_paths
 from server import PromptServer
 
-VERSION = 1
+VERSION = 2
 MAX_LIMIT = 10000
 MAX_DELETE = 500
+THUMB_DEFAULT = 400
+THUMB_MIN, THUMB_MAX = 64, 1024
+THUMB_CACHE_FILES = 4000
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 MEDIA_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic",
     ".mp4", ".mov", ".webm", ".m4v", ".mkv",
@@ -57,6 +70,13 @@ def _root(kind):
     if kind == "output":
         return os.path.realpath(folder_paths.get_output_directory())
     return None
+
+
+def _view_root(kind):
+    """Thumbnails may also show ComfyUI's temp folder, where PreviewImage saves; listing and deleting may not."""
+    if kind == "temp":
+        return os.path.realpath(folder_paths.get_temp_directory())
+    return _root(kind)
 
 
 def _is_media(name):
@@ -135,12 +155,112 @@ def _delete(items):
     return result
 
 
+def _thumb_dir():
+    try:
+        base = folder_paths.get_user_directory()
+    except AttributeError:  # older ComfyUI without a user folder
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "comfy-pocket", "thumbs")
+
+
+_prune_lock = threading.Lock()
+
+
+def _prune(folder):
+    """Keeps the cache small: removes the least recently made thumbnails beyond THUMB_CACHE_FILES."""
+    if not _prune_lock.acquire(blocking=False):
+        return
+    try:
+        names = [entry for entry in os.scandir(folder) if entry.is_file()]
+        if len(names) <= THUMB_CACHE_FILES:
+            return
+        names.sort(key=lambda entry: entry.stat().st_mtime)
+        for entry in names[:len(names) - THUMB_CACHE_FILES * 9 // 10]:
+            try:
+                os.remove(entry.path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    finally:
+        _prune_lock.release()
+
+
+def _video_frame(path):
+    import av  # bundled with current ComfyUI; ImportError means no video thumbnails
+    with av.open(path) as container:
+        for frame in container.decode(video=0):
+            return frame.to_image()
+    return None
+
+
+def _render_thumb(path, size):
+    """Returns (bytes, content type) or None when the file cannot be decoded."""
+    from PIL import Image, ImageOps
+
+    ext = os.path.splitext(path)[1].lower()
+    if ext in VIDEO_EXTENSIONS:
+        try:
+            image = _video_frame(path)
+        except Exception:
+            return None
+        if image is None:
+            return None
+    else:
+        try:
+            image = Image.open(path)
+            image.seek(0)  # first frame of an animation
+            image = ImageOps.exif_transpose(image)
+        except Exception:
+            return None
+    image.thumbnail((size, size), Image.LANCZOS)
+    has_alpha = image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info)
+    image = image.convert("RGBA" if has_alpha else "RGB")
+    buffer = io.BytesIO()
+    try:
+        image.save(buffer, format="WEBP", quality=80, method=4)
+        return buffer.getvalue(), "image/webp"
+    except Exception:  # Pillow built without WebP
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, format="JPEG", quality=80, optimize=True)
+        return buffer.getvalue(), "image/jpeg"
+
+
+def _thumbnail(path, size):
+    stat = os.stat(path)
+    key = hashlib.sha1(f"{path}|{stat.st_mtime_ns}|{stat.st_size}|{size}".encode("utf-8", "surrogatepass")).hexdigest()
+    folder = _thumb_dir()
+    for ext, content_type in ((".webp", "image/webp"), (".jpg", "image/jpeg")):
+        cached = os.path.join(folder, key + ext)
+        try:
+            with open(cached, "rb") as handle:
+                return handle.read(), content_type
+        except OSError:
+            pass
+    rendered = _render_thumb(path, size)
+    if rendered is None:
+        return None
+    data, content_type = rendered
+    try:
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, key + (".webp" if content_type == "image/webp" else ".jpg"))
+        temporary = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, target)
+        _prune(folder)
+    except OSError:
+        pass  # a read-only user folder only costs the cache
+    return rendered
+
+
 routes = PromptServer.instance.routes
 
 
 @routes.get("/pocket/files/info")
 async def pocket_files_info(request):
-    return web.json_response({"name": "comfy-pocket-files", "version": VERSION, "delete": _delete_allowed()})
+    return web.json_response({"name": "comfy-pocket-files", "version": VERSION, "delete": _delete_allowed(),
+                              "thumbnails": True})
 
 
 @routes.get("/pocket/files")
@@ -172,6 +292,35 @@ async def pocket_files_delete(request):
         return web.json_response({"deleted": [], "missing": [], "failed": failed, "disabled": True})
     result = await asyncio.get_running_loop().run_in_executor(None, _delete, items)
     return web.json_response(result)
+
+
+@routes.get("/pocket/files/thumb")
+async def pocket_files_thumb(request):
+    query = request.rel_url.query
+    root = _view_root(query.get("type", "output"))
+    if root is None:
+        return web.json_response({"error": "type must be input, output or temp"}, status=400)
+    filename = query.get("filename", "")
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in IMAGE_EXTENSIONS and ext not in VIDEO_EXTENSIONS:
+        return web.json_response({"error": "not an image or video"}, status=415)
+    path = _resolve(root, query.get("subfolder", ""), filename)
+    if path is None:
+        return web.json_response({"error": "invalid path"}, status=400)
+    if not os.path.isfile(path):
+        return web.json_response({"error": "file not found"}, status=404)
+    try:
+        size = max(THUMB_MIN, min(THUMB_MAX, int(query.get("size", THUMB_DEFAULT))))
+    except ValueError:
+        size = THUMB_DEFAULT
+    try:
+        result = await asyncio.get_running_loop().run_in_executor(None, _thumbnail, path, size)
+    except OSError:
+        result = None
+    if result is None:
+        return web.json_response({"error": "cannot make a thumbnail of this file"}, status=415)
+    data, content_type = result
+    return web.Response(body=data, content_type=content_type, headers={"Cache-Control": "private, max-age=86400"})
 
 
 NODE_CLASS_MAPPINGS = {}

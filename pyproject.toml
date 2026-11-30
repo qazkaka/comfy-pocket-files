@@ -1,7 +1,7 @@
 [project]
 name = "comfy-pocket-files"
-description = "Companion custom node for the Comfy Pocket iOS app: list and delete files in ComfyUI's input/output folders."
-version = "1.0.0"
+description = "Companion custom node for the Comfy Pocket iOS app: list and delete files in ComfyUI's input/output folders, with fast thumbnails."
+version = "1.1.0"
 license = { file = "LICENSE" }
 dependencies = []
 
