@@ -44,15 +44,31 @@ Deleting is off until you turn it on. To allow it, copy `config.example.json` to
 The file is read on every request, so no restart is needed.
 Alternatively, start ComfyUI with the environment variable `COMFY_POCKET_ALLOW_DELETE=1`.
 
+### Trash
+
+Deleted files are not removed at once. They are moved to a `.trash` folder inside the `input` or `output` folder
+(keeping their subfolders, grouped by deletion) and removed for good after **7 days**.
+To restore a file, move it back from `.trash` on the PC. The app does not list `.trash`.
+
+Change the number of days with `"trash_days"` in `config.json` (or the environment variable `COMFY_POCKET_TRASH_DAYS`).
+`0` deletes files at once, as before.
+
+```json
+{
+  "allow_delete": true,
+  "trash_days": 7
+}
+```
+
 `config.json` is ignored by git, so updating the node keeps your setting.
 
 ## Routes
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/pocket/files/info` | Name, version, and whether deletion is allowed |
+| GET | `/pocket/files/info` | Name, version, whether deletion is allowed, trash days, and free disk space of the output folder |
 | GET | `/pocket/files?type=input\|output&limit=2000` | Media files, newest first, including subfolders (max 10000) |
-| POST | `/pocket/files/delete` | Deletes the given files (max 500 per request) |
+| POST | `/pocket/files/delete` | Moves the given files to `.trash` (or deletes them when `trash_days` is 0; max 500 per request) |
 | GET | `/pocket/files/thumb?filename=…&subfolder=…&type=input\|output\|temp&size=400` | A small WebP of an image, or of a video's first frame (size 64–1024) |
 
 Thumbnails are cached in ComfyUI's `user/comfy-pocket/thumbs` folder (up to about 4000 files) and remade when the original changes.

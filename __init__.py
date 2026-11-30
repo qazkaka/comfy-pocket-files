@@ -21,6 +21,10 @@ These routes have the same access control as the rest of ComfyUI: anyone who can
 Deleting is disabled by default. To allow it, create `config.json` next to this file with {"allow_delete": true}
 (see config.example.json). The file is read on every request, so no restart is needed.
 Alternatively, start ComfyUI with the environment variable COMFY_POCKET_ALLOW_DELETE=1.
+
+Deleted files are moved to a `.trash` folder inside the input/output folder and removed for good after
+`trash_days` days (default 7). Set "trash_days": 0 in config.json (or COMFY_POCKET_TRASH_DAYS=0) to delete at once.
+/pocket/files/info also reports the free space of the output folder's disk, for the app's server status.
 """
 
 import asyncio
@@ -28,14 +32,19 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import threading
+import time
+import uuid
 
 from aiohttp import web
 
 import folder_paths
 from server import PromptServer
 
-VERSION = 2
+VERSION = 3
+TRASH_FOLDER = ".trash"
+DEFAULT_TRASH_DAYS = 7
 MAX_LIMIT = 10000
 MAX_DELETE = 500
 THUMB_DEFAULT = 400
@@ -53,15 +62,37 @@ MEDIA_EXTENSIONS = {
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
 
-def _delete_allowed():
+def _config():
     """Read on every request so a config change applies without restarting ComfyUI."""
-    if os.environ.get("COMFY_POCKET_ALLOW_DELETE", "").strip().lower() in ("1", "true", "yes"):
-        return True
     try:
         with open(CONFIG_PATH, encoding="utf-8") as handle:
-            return json.load(handle).get("allow_delete") is True
-    except (OSError, ValueError, AttributeError):
-        return False
+            config = json.load(handle)
+        return config if isinstance(config, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _delete_allowed():
+    if os.environ.get("COMFY_POCKET_ALLOW_DELETE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    return _config().get("allow_delete") is True
+
+
+def _trash_days():
+    """Days deleted files stay in .trash; 0 deletes at once."""
+    value = os.environ.get("COMFY_POCKET_TRASH_DAYS", "").strip() or _config().get("trash_days", DEFAULT_TRASH_DAYS)
+    try:
+        return max(0, min(365, int(value)))
+    except (TypeError, ValueError):
+        return DEFAULT_TRASH_DAYS
+
+
+def _disk(root):
+    try:
+        usage = shutil.disk_usage(root)
+        return {"free": usage.free, "total": usage.total}
+    except OSError:
+        return None
 
 
 def _root(kind):
@@ -121,8 +152,44 @@ def _resolve(root, subfolder, filename):
     return target
 
 
+def _trash_root(root):
+    """The .trash folder of an input/output folder, or None when it is not a plain folder inside it."""
+    trash = os.path.join(root, TRASH_FOLDER)
+    if os.path.islink(trash) or (os.path.exists(trash) and not os.path.isdir(trash)):
+        return None
+    return trash
+
+
+def _purge_trash(root, days):
+    """Removes trash batches older than `days`. Batch folders are named `<unix time>-<random>`."""
+    trash = _trash_root(root)
+    if trash is None or not os.path.isdir(trash):
+        return
+    limit = time.time() - days * 86400
+    for entry in os.scandir(trash):
+        try:
+            created = int(entry.name.split("-", 1)[0])
+        except ValueError:
+            continue
+        if created < limit and entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path, ignore_errors=True)
+
+
+def _move_to_trash(root, path, batch):
+    trash = _trash_root(root)
+    if trash is None:
+        raise OSError(f"{TRASH_FOLDER} is not a folder")
+    relative = os.path.relpath(path, root)
+    target = os.path.join(trash, batch, relative)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    shutil.move(path, target)
+
+
 def _delete(items):
     result = {"deleted": [], "missing": [], "failed": []}
+    days = _trash_days()
+    batch = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    roots = set()
     for item in items[:MAX_DELETE]:
         if not isinstance(item, dict):
             continue
@@ -148,10 +215,17 @@ def _delete(items):
             result["failed"].append({**key, "error": "not a file"})
             continue
         try:
-            os.remove(path)
+            if days > 0:
+                _move_to_trash(root, path, batch)
+                roots.add(root)
+            else:
+                os.remove(path)
             result["deleted"].append(key)
         except OSError as error:
             result["failed"].append({**key, "error": str(error)})
+    for root in roots:
+        _purge_trash(root, days)
+    result["trash_days"] = days
     return result
 
 
@@ -259,8 +333,9 @@ routes = PromptServer.instance.routes
 
 @routes.get("/pocket/files/info")
 async def pocket_files_info(request):
+    output = _root("output")
     return web.json_response({"name": "comfy-pocket-files", "version": VERSION, "delete": _delete_allowed(),
-                              "thumbnails": True})
+                              "thumbnails": True, "trash_days": _trash_days(), "disk": _disk(output)})
 
 
 @routes.get("/pocket/files")
@@ -273,7 +348,9 @@ async def pocket_files_list(request):
         limit = max(1, min(MAX_LIMIT, int(request.rel_url.query.get("limit", "2000"))))
     except ValueError:
         limit = 2000
-    entries = await asyncio.get_running_loop().run_in_executor(None, _scan, kind, root)
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _purge_trash, root, _trash_days())
+    entries = await loop.run_in_executor(None, _scan, kind, root)
     return web.json_response({"files": entries[:limit], "total": len(entries), "delete": _delete_allowed()})
 
 

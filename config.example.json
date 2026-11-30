@@ -1,3 +1,4 @@
 {
-  "allow_delete": false
+  "allow_delete": false,
+  "trash_days": 7
 }
