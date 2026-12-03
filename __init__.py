@@ -33,6 +33,8 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -42,7 +44,8 @@ from aiohttp import web
 import folder_paths
 from server import PromptServer
 
-VERSION = 3
+VERSION = 4
+SENSOR_CACHE_SECONDS = 2.0
 TRASH_FOLDER = ".trash"
 DEFAULT_TRASH_DAYS = 7
 MAX_LIMIT = 10000
@@ -93,6 +96,106 @@ def _disk(root):
         return {"free": usage.free, "total": usage.total}
     except OSError:
         return None
+
+
+# region Sensors
+
+def _number(text):
+    """A reading from a vendor tool, or None for "[N/A]", "N/A" and other non-numbers."""
+    try:
+        value = float(str(text).strip().split()[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+    return value if value == value else None  # NaN
+
+
+def _run(command, timeout=3):
+    """Runs a vendor tool and returns its output, or None when it is missing, fails or hangs."""
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _nvidia_gpus():
+    """NVIDIA GPUs through nvidia-smi, which comes with the driver on Windows, Linux and WSL."""
+    out = _run(["nvidia-smi", "--query-gpu=index,name,temperature.gpu,utilization.gpu,power.draw,power.limit,fan.speed",
+                "--format=csv,noheader,nounits"])
+    gpus = []
+    for line in (out or "").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 7:
+            continue
+        gpus.append({"index": int(_number(parts[0]) or 0), "name": parts[1], "temperature": _number(parts[2]),
+                     "utilization": _number(parts[3]), "power": _number(parts[4]), "power_limit": _number(parts[5]),
+                     "fan": _number(parts[6])})
+    return gpus
+
+
+def _amd_gpus():
+    """AMD GPUs through rocm-smi (Linux)."""
+    out = _run(["rocm-smi", "--showtemp", "--showuse", "--showpower", "--showproductname", "--json"])
+    try:
+        cards = json.loads(out) if out else {}
+    except ValueError:
+        return []
+    gpus = []
+    for index, (card, values) in enumerate(sorted(cards.items())):
+        if not card.startswith("card") or not isinstance(values, dict):
+            continue
+
+        def find(*words):
+            for key, value in values.items():
+                if all(word in key.lower() for word in words):
+                    return _number(value)
+            return None
+
+        name = values.get("Card series") or values.get("Card Series") or values.get("Card model") or card
+        gpus.append({"index": index, "name": str(name), "temperature": find("temperature", "edge") or find("temperature"),
+                     "utilization": find("gpu use"), "power": find("power", "(w)"), "power_limit": None, "fan": None})
+    return gpus
+
+
+# Sensor chips that report the CPU package, most specific first (Intel, AMD, ARM boards, generic ACPI).
+CPU_CHIPS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal", "soc_thermal", "acpitz")
+CPU_LABELS = ("package id 0", "tctl", "tdie", "tccd1")
+
+
+def _cpu_temperature():
+    """The CPU package temperature where the OS exposes it (Linux). Windows, WSL and macOS do not, so this is None there."""
+    try:
+        import psutil
+        readings = psutil.sensors_temperatures() if hasattr(psutil, "sensors_temperatures") else {}
+    except Exception:
+        return None
+    for chip in CPU_CHIPS:
+        entries = readings.get(chip) or []
+        for label in CPU_LABELS:
+            for entry in entries:
+                if (entry.label or "").lower() == label and entry.current:
+                    return float(entry.current)
+        values = [entry.current for entry in entries if entry.current]
+        if values:
+            return float(max(values))
+    return None
+
+
+_sensor_cache = {"time": 0.0, "value": None}
+_sensor_lock = threading.Lock()
+
+
+def _sensors():
+    with _sensor_lock:
+        if _sensor_cache["value"] is not None and time.monotonic() - _sensor_cache["time"] < SENSOR_CACHE_SECONDS:
+            return _sensor_cache["value"]
+    value = {"gpus": _nvidia_gpus() or _amd_gpus(), "cpu": {"temperature": _cpu_temperature()}}
+    with _sensor_lock:
+        _sensor_cache.update(time=time.monotonic(), value=value)
+    return value
+
+# endregion
 
 
 def _root(kind):
@@ -335,7 +438,13 @@ routes = PromptServer.instance.routes
 async def pocket_files_info(request):
     output = _root("output")
     return web.json_response({"name": "comfy-pocket-files", "version": VERSION, "delete": _delete_allowed(),
-                              "thumbnails": True, "trash_days": _trash_days(), "disk": _disk(output)})
+                              "thumbnails": True, "sensors": True, "trash_days": _trash_days(), "disk": _disk(output)})
+
+
+@routes.get("/pocket/files/sensors")
+async def pocket_files_sensors(request):
+    """GPU temperature, use and power, and the CPU temperature where the PC can report them. Missing readings are null."""
+    return web.json_response(await asyncio.to_thread(_sensors))
 
 
 @routes.get("/pocket/files")

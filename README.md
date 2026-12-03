@@ -62,11 +62,22 @@ Change the number of days with `"trash_days"` in `config.json` (or the environme
 
 `config.json` is ignored by git, so updating the node keeps your setting.
 
+## Temperatures
+
+The app's server status screen shows temperatures from `/pocket/files/sensors`:
+
+- NVIDIA GPUs: read with `nvidia-smi`, which comes with the driver (Windows, Linux and WSL).
+- AMD GPUs: read with `rocm-smi` on Linux.
+- CPU: read with psutil on Linux. Windows, WSL and macOS do not expose the CPU temperature this way, so it is not shown there.
+
+Readings are cached for two seconds. Nothing extra is installed or started for this.
+
 ## Routes
 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/pocket/files/info` | Name, version, whether deletion is allowed, trash days, and free disk space of the output folder |
+| GET | `/pocket/files/sensors` | GPU temperature, use, power and fan, and the CPU temperature, where the PC can report them (1.3 or later) |
 | GET | `/pocket/files?type=input\|output&limit=2000` | Media files, newest first, including subfolders (max 10000) |
 | POST | `/pocket/files/delete` | Moves the given files to `.trash` (or deletes them when `trash_days` is 0; max 500 per request) |
 | GET | `/pocket/files/thumb?filename=…&subfolder=…&type=input\|output\|temp&size=400` | A small WebP of an image, or of a video's first frame (size 64–1024) |
